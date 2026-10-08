@@ -540,6 +540,7 @@ import {
   generateSvgRasterPreview,
   generateThumbnail,
   isEmptyUploadedFile,
+  isAttachmentDownloadProxyEnabled,
   isOversizedUploadedFile,
   isSvgAttachmentMimeType,
   normalizeAttachmentFilename,
@@ -7605,6 +7606,7 @@ async function resolveAgentApiAttachmentDownloadTarget(
 function presignAgentApiAttachmentDownload(
   target: AgentApiAttachmentDownloadTarget,
 ): Promise<{ readonly url: string; readonly expiresAt: string }> | null {
+  if (isAttachmentDownloadProxyEnabled()) return null;
   if (!target.storage.getPresignedUrl) return null;
   const mediaSigned = resolveAttachmentReadSignedUrl({
     storageKey: target.attachment.storageKey,
