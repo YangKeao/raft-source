@@ -85,7 +85,11 @@ import {
   type StoredShortcutOverrides,
   type TimeFormatPreference,
 } from "@botiverse/raft-shared";
-import { getRegistrationBlockedReason } from "../services/registrationPolicy";
+import {
+  getRegistrationBlockedReason,
+  REGISTRATION_DISABLED_MESSAGE,
+  REGISTRATION_INVITE_REQUIRED_MESSAGE,
+} from "../services/registrationPolicy";
 import {
   createAvatarUpload,
   MAX_PROFILE_AVATAR_BYTES,
@@ -186,6 +190,7 @@ const emailRegisterRequestSchema = z.object({
   email: z.string().min(1),
   password: z.string().min(1),
   name: z.string().min(1).optional(),
+  inviteToken: z.string().min(1).max(512).optional(),
   stagingSelfAccountCapability: z.string().min(32).max(256).optional(),
 }).passthrough();
 
@@ -662,6 +667,25 @@ function parseSocialAccountCreationSource(raw: any): "oauth" | "invite" {
   return raw?.legalAcceptanceSource === "invite" ? "invite" : "oauth";
 }
 
+async function hasValidRegistrationInvite(raw: any, email: string): Promise<boolean> {
+  const token = typeof raw?.inviteToken === "string" ? raw.inviteToken : "";
+  if (!token) return false;
+  return inviteService.isInviteValidForRegistration(token, email);
+}
+
+function registrationErrorResponse(res: Response, err: unknown): boolean {
+  const message = err instanceof Error ? err.message : "";
+  if (message === REGISTRATION_INVITE_REQUIRED_MESSAGE) {
+    refuse(res, 403, { code: "registration_invite_required", error: message });
+    return true;
+  }
+  if (message === REGISTRATION_DISABLED_MESSAGE) {
+    refuse(res, 403, { code: "registration_disabled", error: "New account registration is currently unavailable" });
+    return true;
+  }
+  return false;
+}
+
 function getAgreementRequestMetadata(req: { ip?: string; get: (name: string) => string | undefined }) {
   return {
     ipAddress: req.ip ?? null,
@@ -797,10 +821,7 @@ function nativeAppleOAuthErrorResponse(res: Response, err: unknown): boolean {
     refuse(res, 409, { code: "account_conflict", error: thrownSentenceOr(message, "An account with this email already exists.") });
     return true;
   }
-  if (message.includes("Registration is currently disabled")) {
-    refuse(res, 403, { code: "registration_disabled", error: "New account registration is currently unavailable" });
-    return true;
-  }
+  if (registrationErrorResponse(res, err)) return true;
   if (
     message.startsWith("native_apple_") ||
     message.includes("jwt") ||
@@ -875,12 +896,13 @@ async function completeMobileOAuthResponse(req: Request, res: Response, params: 
       legalAcceptanceService.requireCurrentLegalAcceptance(parseLegalAcceptance(req.body));
       const profile = socialProfileFromCompletion(getSocialAuthProvider(completion.provider)!, completion);
       const creationSource = parseSocialAccountCreationSource(req.body);
+      const registrationInviteValidated = await hasValidRegistrationInvite(req.body, profile.email);
       user = await userService.createSocialUser(
         profile,
         parseLegalAcceptance(req.body),
         legalAcceptanceService.getRequestLegalMetadata(req),
         creationSource,
-        { deferProfileSetup: true },
+        { deferProfileSetup: true, registrationInviteValidated },
       );
       recordAccountCreated(req, user.id, completion.provider, creationSource, parseSignupCampaign(req.body));
     } catch (err) {
@@ -917,11 +939,6 @@ async function completeMobileOAuthResponse(req: Request, res: Response, params: 
 
 // Register
 authRouter.post("/register", async (req, res) => {
-  const registrationBlockedReason = getRegistrationBlockedReason();
-  if (registrationBlockedReason) {
-    refuse(res, 403, { code: "registration_disabled", error: registrationBlockedReason });
-    return;
-  }
   try {
     if (await rejectLegacyPrivacyVersionRegister(req, res)) return;
   } catch (err) {
@@ -933,7 +950,20 @@ authRouter.post("/register", async (req, res) => {
   req.body = body;
 
   try {
-    const { email, password, name, stagingSelfAccountCapability } = body;
+    const { email, password, name, inviteToken, stagingSelfAccountCapability } = body;
+    const hasValidInvite = inviteToken
+      ? await inviteService.isInviteValidForRegistration(inviteToken, email)
+      : false;
+    const registrationBlockedReason = getRegistrationBlockedReason({ hasValidInvite });
+    if (registrationBlockedReason) {
+      refuse(res, 403, {
+        code: registrationBlockedReason === REGISTRATION_INVITE_REQUIRED_MESSAGE
+          ? "registration_invite_required"
+          : "registration_disabled",
+        error: registrationBlockedReason,
+      });
+      return;
+    }
     if (stagingSelfAccountCapability && (process.env.SLOCK_RELEASE_BRANCH !== "staging" || !/@mail\.build$/i.test(email))) {
       refuse(res, 403, { code: "registration_disabled", error: "Staging self-account registration is unavailable" });
       return;
@@ -1008,6 +1038,7 @@ authRouter.post("/register", async (req, res) => {
       res.status(legalResponse.status).json(legalResponse.body);
       return;
     }
+    if (registrationErrorResponse(res, err)) return;
     const msg = err?.message || "";
     if (msg === "Username is already taken") {
       refuse(res, 409, { code: "AUTH_USERNAME_TAKEN", error: msg });
@@ -1548,12 +1579,13 @@ authRouter.post("/:provider/complete", async (req, res, next) => {
     if (!userId) {
       const profile = socialProfileFromCompletion(provider, completion);
       const creationSource = parseSocialAccountCreationSource(req.body);
+      const registrationInviteValidated = await hasValidRegistrationInvite(req.body, profile.email);
       const user = await userService.createSocialUser(
         profile,
         parseLegalAcceptance(req.body),
         legalAcceptanceService.getRequestLegalMetadata(req),
         creationSource,
-        { deferProfileSetup: true },
+        { deferProfileSetup: true, registrationInviteValidated },
       );
       recordAccountCreated(req, user.id, provider.id, creationSource, parseSignupCampaign(req.body), completion.returnTo);
       userId = user.id;
@@ -1590,6 +1622,7 @@ authRouter.post("/:provider/complete", async (req, res, next) => {
       return;
     }
     if (pendingSocialLinkErrorResponse(res, err)) return;
+    if (registrationErrorResponse(res, err)) return;
     const message = err?.message || "";
     if (message.includes("Invalid") || message.includes("expired") || message.includes("mismatch")) {
       setRequestTraceErrorCode(res, "completion_invalid");

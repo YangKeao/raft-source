@@ -168,6 +168,9 @@ export default function SocialAuthCallbackPage() {
         code: callbackParams.code,
         // The campaign link this tab landed on, for account_created: either post can be the one that creates the account.
         ...(callbackParams.mode === "link" ? {} : signupCampaignBody()),
+        ...(window.localStorage.getItem(PENDING_INVITE_STORAGE_KEY)
+          ? { inviteToken: window.localStorage.getItem(PENDING_INVITE_STORAGE_KEY)! }
+          : {}),
         ...(includeLegalAcceptance
           ? {
               acceptTerms: true,

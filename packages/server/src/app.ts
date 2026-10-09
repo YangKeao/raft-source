@@ -185,28 +185,6 @@ import { responseCompression } from "./middleware/responseCompression";
 
 
 export const CORS_PREFLIGHT_MAX_AGE_SECONDS = 7200;
-
-// The CORS answer of the whole API, the Socket.IO endpoint's too
-// (setupSocket). Preflights: cors() answers every one itself, ahead of any
-// route, auth or parser. The answer must equal the CloudFront edge function
-// api-raft-build-cors-preflight's (the deploy check
-// scripts/deploy/aws-cors-preflight-parity.mjs holds the two equal): the
-// Global Accelerator ingress has no edge, so there the server's is the only
-// answer (routes/corsPreflight.api.test.ts runs the check's cases on every
-// path family).
-//
-// The web app calls the API cross-origin with an Authorization header, so
-// every request needs a preflight. Without Access-Control-Max-Age Chrome
-// caches each one for 5s (per URL + method + headers): on prod a channel
-// switch sent 13 OPTIONS round trips ahead of its GETs. 7200s is Chrome's cap.
-// A cross-origin script reads only the safelisted response headers unless
-// they are exposed: the web client reads the sync horizon of /messages/sync,
-// and X-Raft-Stale / Retry-After of the unread and Activity reads to say
-// they may be out of date and to pace its retries (routes/rwStaleRead.ts),
-// X-Trace-Id to show a reportable id on errors (#proj-o11y:#18), and
-// X-Raft-Inbox-Backend of the Activity read for its drift check (#244),
-// and X-Amz-Cf-Pop (set by CloudFront) so web.http.client can say which
-// edge location answered.
 export function webCorsOptions(): CorsOptions {
   return {
     origin: getWebCorsOriginOption(),
@@ -214,6 +192,14 @@ export function webCorsOptions(): CorsOptions {
     maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
     exposedHeaders: [SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER, STALE_RESPONSE_HEADER, STALE_AGE_HEADER, "Retry-After", TRACE_ID_RESPONSE_HEADER, INBOX_BACKEND_HEADER, "X-Amz-Cf-Pop"],
   };
+}
+
+export const DEFAULT_AUTH_LOGIN_RATE_LIMIT_MAX = 20;
+export const DEFAULT_AUTH_REGISTRATION_RATE_LIMIT_MAX = 10;
+
+export function positiveIntegerEnv(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 export function rateLimitUserOrIpKey(req: Pick<Request, "ip" | "userId"> & { headers?: Request["headers"] }): string {
@@ -1327,6 +1313,31 @@ export function createApp(options: CreateAppOptions = {}): Express {
     names: { client: "oauth_account_login_status_client", invalidClient: "oauth_account_login_status_invalid_client" },
   });
 
+  // Login and account creation are the two anonymous auth operations where a
+  // high shared ceiling is unsafe. Keep the rest of the auth surface on the
+  // generous general limiter so refresh, device authorization, and native-app
+  // polling are not disrupted.
+  const loginLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: positiveIntegerEnv(process.env.AUTH_LOGIN_RATE_LIMIT_MAX, DEFAULT_AUTH_LOGIN_RATE_LIMIT_MAX),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many login attempts. Please try again in a minute." },
+    skip: () => isTestEnv && (options.testHarness?.skipAuthRateLimit ?? false),
+  });
+
+  const registrationLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: positiveIntegerEnv(
+      process.env.AUTH_REGISTRATION_RATE_LIMIT_MAX,
+      DEFAULT_AUTH_REGISTRATION_RATE_LIMIT_MAX,
+    ),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many registration attempts. Please try again in a minute." },
+    skip: () => isTestEnv && (options.testHarness?.skipAuthRateLimit ?? false),
+  });
+
   // Separate (more lenient) limiter for join-link invite flow endpoints.
   const inviteFlowLimiter = rateLimit({
     // replica-local for now: keyed by IP, and spans carry no client IP to
@@ -1375,6 +1386,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Auth routes (rate limited, no auth required)
   // Apply stricter limiter specifically to forgot-password before the general auth limiter
   app.use("/api/auth/forgot-password", forgotPasswordLimiter);
+  app.use("/api/auth/login", loginLimiter);
+  app.use("/api/auth/register", registrationLimiter);
   app.use("/api/auth/invite-info", inviteFlowLimiter);
   app.use("/api/auth/accept-invite", inviteFlowLimiter);
   // task #30 PR-A2 (RFC v0.8 contract v3 §3): shared device-code login
