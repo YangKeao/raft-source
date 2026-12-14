@@ -185,6 +185,28 @@ import { responseCompression } from "./middleware/responseCompression";
 
 
 export const CORS_PREFLIGHT_MAX_AGE_SECONDS = 7200;
+
+// The CORS answer of the whole API, the Socket.IO endpoint's too
+// (setupSocket). Preflights: cors() answers every one itself, ahead of any
+// route, auth or parser. The answer must equal the CloudFront edge function
+// api-raft-build-cors-preflight's (the deploy check
+// scripts/deploy/aws-cors-preflight-parity.mjs holds the two equal): the
+// Global Accelerator ingress has no edge, so there the server's is the only
+// answer (routes/corsPreflight.api.test.ts runs the check's cases on every
+// path family).
+//
+// The web app calls the API cross-origin with an Authorization header, so
+// every request needs a preflight. Without Access-Control-Max-Age Chrome
+// caches each one for 5s (per URL + method + headers): on prod a channel
+// switch sent 13 OPTIONS round trips ahead of its GETs. 7200s is Chrome's cap.
+// A cross-origin script reads only the safelisted response headers unless
+// they are exposed: the web client reads the sync horizon of /messages/sync,
+// and X-Raft-Stale / Retry-After of the unread and Activity reads to say
+// they may be out of date and to pace its retries (routes/rwStaleRead.ts),
+// X-Trace-Id to show a reportable id on errors (#proj-o11y:#18), and
+// X-Raft-Inbox-Backend of the Activity read for its drift check (#244),
+// and X-Amz-Cf-Pop (set by CloudFront) so web.http.client can say which
+// edge location answered.
 export function webCorsOptions(): CorsOptions {
   return {
     origin: getWebCorsOriginOption(),

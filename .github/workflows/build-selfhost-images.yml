@@ -11,6 +11,9 @@ on:
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
       - packages/**
+      - patches/**
+      - vendor/**
+      - manual/**
       - scripts/dev/raftdev-risingwave-bootstrap.ts
       - infra/risingwave/sql/**
 
@@ -25,7 +28,7 @@ concurrency:
 env:
   SERVER_IMAGE: ghcr.io/yangkeao/raft-server
   WEB_IMAGE: ghcr.io/yangkeao/raft-web
-  RELEASE_NAME: v1.24.0-source.1-selfhost
+  RELEASE_NAME: v1.63.0-source.1-selfhost
 
 jobs:
   build:
